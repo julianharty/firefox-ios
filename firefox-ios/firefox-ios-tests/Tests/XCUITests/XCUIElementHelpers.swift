@@ -326,6 +326,27 @@ extension XCUIElement {
         return true
     }
 
+    /// Types `text` and, if the field lost its first characters (a simulator carrying a stale
+    /// `HardwareKeyboardLastSeen` preference drops the first keystroke of each launch), clears via
+    /// `clear` and types once more. Returns whether the field holds `text`.
+    @discardableResult
+    func typeTextAndRetypeIfTruncated(_ text: String, clear: () -> Void) -> Bool {
+        typeText(text)
+        if holdsTypedText(text) { return true }
+        let firstAttempt = value as? String ?? "nil"
+        clear()
+        typeText(text)
+        let intact = holdsTypedText(text)
+        XCTContext.runActivity(named: "Retyped after a truncated first attempt ('\(firstAttempt)'); "
+                               + (intact ? "intact now" : "still wrong: '\(value as? String ?? "nil")'")) { _ in }
+        return intact
+    }
+
+    private func holdsTypedText(_ text: String) -> Bool {
+        guard let current = value as? String else { return false }
+        return current.hasPrefix(String(text.prefix(12)))
+    }
+
     /// Mean relative luminance of the element's on-screen pixels, from 0 (black) to 1 (white).
     func averageLuminance() -> Double {
         let pixels = sampledRGBAPixels()
