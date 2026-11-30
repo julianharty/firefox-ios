@@ -494,13 +494,37 @@ class BaseTestCase: XCTestCase {
         return isIPhoneDuo()
     }
 
-    /// - Parameter timeout: how long the loading indicator may stay up. Raise it for slow resources.
-    func waitUntilPageLoad(timeout: TimeInterval = 10) {
+    /// Waits for the loading indicator to go, then for the web view to expose content, so a slow
+    /// page start on a starved host is not charged to the caller's element wait. Never fails the test.
+    /// - Parameters:
+    ///   - timeout: how long the loading indicator may stay up. Raise it for slow resources.
+    ///   - contentTimeout: how long the web view may take to expose content after a load was seen;
+    ///     without an observed load the web view gets 2 s, and no web view at all returns at once.
+    func waitUntilPageLoad(timeout: TimeInterval = 10, contentTimeout: TimeInterval = TIMEOUT_LONG) {
         let app = XCUIApplication()
         let progressIndicator = app.progressIndicators.element(boundBy: 0)
-        if progressIndicator.mozWaitForElementToExist(timeout: 5, failOnTimeout: false) {
+        let loadObserved = progressIndicator.mozWaitForElementToExist(timeout: 5, failOnTimeout: false)
+        if loadObserved {
             // Wait for the loading indicator to disappear
             mozWaitForElementToNotExist(progressIndicator, timeout: timeout, failOnTimeout: false)
+        }
+
+        let webView = app.webViews.firstMatch
+        let budget: TimeInterval
+        if loadObserved {
+            budget = contentTimeout
+        } else if webView.exists {
+            budget = min(contentTimeout, 2)
+        } else {
+            return
+        }
+        let webContent = webView.descendants(matching: .any).firstMatch
+        let outcome = pollUntil(timeout: budget) { webContent.exists }
+        if !outcome.satisfied {
+            let web = outcome.stats.slowestPoll < pollTimeThatMeansTheSessionIsNotAnswering
+                ? webContentSummary(in: app) : "web view not inspected: the automation session is not answering"
+            XCTContext.runActivity(named: "waitUntilPageLoad: no web content after "
+                                   + "\(outcome.stats.summary); \(web); \(hostLoadSummary())") { _ in }
         }
     }
 
