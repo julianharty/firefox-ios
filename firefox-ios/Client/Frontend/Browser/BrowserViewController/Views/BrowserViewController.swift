@@ -124,6 +124,7 @@ class BrowserViewController: UIViewController,
     var downloadProgressManager: DownloadProgressManager?
     let tabsPanelTelemetry: TabsPanelTelemetry
     let toolbarTelemetry: ToolbarTelemetry
+    let vpnTelemetry: VPNClientTelemetry
     let recordVisitManager: RecordVisitObserving
     let relayController: RelayControllerProtocol
 
@@ -154,6 +155,13 @@ class BrowserViewController: UIViewController,
             overlayState: overlayManager
         )
     }()
+
+    /// Set on background if the VPN is running
+    private var shouldShowVPNStatusPill = false
+    private lazy var vpnStatusPillPresenter = VPNStatusPillPresenter(topAnchorView: header) { [weak self] in
+        self?.navigationHandler?.presentVPNSettings()
+    }
+
     private var quickAnswersReturnPillLayoutContext: QuickAnswersReturnPillPresenter.LayoutContext {
         let isMinimized = store.state.componentState(
             ToolbarState.self,
@@ -552,6 +560,7 @@ class BrowserViewController: UIViewController,
         self.zoomManager = ZoomPageManager(windowUUID: tabManager.windowUUID)
         self.tabsPanelTelemetry = TabsPanelTelemetry(gleanWrapper: gleanWrapper, logger: logger)
         self.toolbarTelemetry = ToolbarTelemetry(gleanWrapper: gleanWrapper)
+        self.vpnTelemetry = DefaultVPNTelemetry(gleanWrapper: gleanWrapper)
         self.userInitiatedQueue = userInitiatedQueue
         self.recordVisitManager = recordVisitManager ?? RecordVisitObservationManager(historyHandler: profile.places)
         self.relayController = (UIApplication.shared.delegate as? AppDelegate)?.relayController ?? RelayController()
@@ -716,6 +725,7 @@ class BrowserViewController: UIViewController,
         }
 
         quickAnswersReturnPillPresenter?.bringPillToFront()
+        vpnStatusPillPresenter.bringPillToFront()
 
         if shouldUpdateBlurViews {
             updateBlurViews(scrollOffset: scrollOffset)
@@ -763,13 +773,6 @@ class BrowserViewController: UIViewController,
         bottomContainer.isClearBackground = true
         bottomBlurView.isHidden = isScrollAlphaZero
         bottomContainer.isHidden = isScrollAlphaZero
-
-        // Below iOS 26 the bottom toolbar collapses by translating off-screen, so the blur stays.
-        // The auto-translate prompt extends the blur over its area; after the prompt fades on
-        // collapse the blur lingers as a ghost layer, so hide it explicitly here. (FXIOS-15971)
-        if #unavailable(iOS 26.0), autoTranslatePrompt != nil, isToolbarCollapsed {
-            bottomBlurView.isHidden = true
-        }
 
         let views: [UIView] = [header, overKeyboardContainer, bottomContainer, statusBarOverlay]
         views.forEach {
@@ -913,6 +916,7 @@ class BrowserViewController: UIViewController,
     }
 
     func appDidEnterBackgroundNotification() {
+        shouldShowVPNStatusPill = vpnStatusPillPresenter.isVPNRunning
         displayedPopoverController?.dismiss(animated: false) {
             self.updateDisplayedPopoverProperties = nil
             self.displayedPopoverController = nil
@@ -952,6 +956,21 @@ class BrowserViewController: UIViewController,
 
     func sceneDidActivateNotification() {
         privacyWindowHelper.removeWindow()
+        discardKeyboardStateIfKeyboardIsGone()
+    }
+
+    /// The keyboard can be dismissed while the app is in the background without a hide notification
+    /// reaching us, which would leave the keyboard spacer pushing the bottom address bar up the screen.
+    private func discardKeyboardStateIfKeyboardIsGone() {
+        guard keyboardState != nil, !containsFirstResponder(view.window ?? view) else { return }
+
+        updateKeyboardState(nil)
+        adjustBottomSearchBarForKeyboard()
+        updateBottomContentStackViewConstraints()
+    }
+
+    private func containsFirstResponder(_ view: UIView) -> Bool {
+        return view.isFirstResponder || view.subviews.contains { containsFirstResponder($0) }
     }
 
     func appWillResignActiveNotification() {
@@ -1016,6 +1035,7 @@ class BrowserViewController: UIViewController,
 
         NightModeHelper.cleanNightModeDefaults()
         dispatchStartAtHomeAction(windowUUID: uuid)
+        showVPNStatusPillIfNeeded()
     }
 
     // MARK: - Summarize
@@ -1177,7 +1197,7 @@ class BrowserViewController: UIViewController,
 
         setupEssentialUI()
         subscribeToRedux()
-        tabManager.restoreTabs()
+        restoreTabsAfterVPNReconnect()
         updateAddressToolbarContainerPosition(for: traitCollection)
         if isTabScrollRefactoringEnabled {
             setupToolbarAnimator()
@@ -1189,6 +1209,30 @@ class BrowserViewController: UIViewController,
             // App startup telemetry accesses RustLogins to queryLogins, shouldn't be on the app startup critical path
             await self?.trackStartupTelemetry()
         }
+    }
+
+    /// While the VPN reconnects at launch, tabs wait so they load through the proxy.
+    /// An overlay blocks browsing until then.
+    private func restoreTabsAfterVPNReconnect() {
+        guard AppEventQueue.activityIsInProgress(.vpnReconnect) else {
+            tabManager.restoreTabs()
+            return
+        }
+        let overlay = showVPNReconnectOverlay()
+        AppEventQueue.wait(for: .vpnReconnect) { [weak self] in
+            ensureMainThread {
+                overlay.removeFromSuperview()
+                self?.tabManager.restoreTabs()
+            }
+        }
+    }
+
+    private func showVPNReconnectOverlay() -> VPNReconnectOverlayView {
+        let overlay: VPNReconnectOverlayView = .build()
+        overlay.applyTheme(theme: currentTheme())
+        view.addSubview(overlay)
+        overlay.pinToSuperview()
+        return overlay
     }
 
     private func setupEssentialUI() {
@@ -1832,6 +1876,7 @@ class BrowserViewController: UIViewController,
                    bottomContentStackView, bottomContainer, overKeyboardContainer]
             frontViews.filter { $0.superview === view }.forEach(view.bringSubviewToFront)
             quickAnswersReturnPillPresenter?.bringPillToFront()
+            vpnStatusPillPresenter.bringPillToFront()
             if let searchView = searchController?.view, searchView.superview === view {
                 view.bringSubviewToFront(searchView)
             }
@@ -2040,6 +2085,7 @@ class BrowserViewController: UIViewController,
         view.bringSubviewToFront(header)
         view.bringSubviewToFront(overKeyboardContainer)
         quickAnswersReturnPillPresenter?.bringPillToFront()
+        vpnStatusPillPresenter.bringPillToFront()
         documentLoadingView.animateLoadingAppearanceIfNeeded()
         documentLoadingView.applyTheme(theme: currentTheme())
         self.documentLoadingView = documentLoadingView
@@ -2087,6 +2133,18 @@ class BrowserViewController: UIViewController,
             addressToolbarContainer.layoutIfNeeded()
         }
         quickAnswersReturnPillPresenter.updateLayout(quickAnswersReturnPillLayoutContext, animated: animated)
+    }
+
+    // MARK: - VPN status pill
+
+    /// Only shows the pill when the app returns from the background, if the VPN was on when it left.
+    private func showVPNStatusPillIfNeeded() {
+        guard shouldShowVPNStatusPill,
+              featureFlagsProvider.isEnabled(.vpnFeature),
+              featureFlagsProvider.isEnabled(.vpnStatusPill)
+        else { return }
+        shouldShowVPNStatusPill = false
+        vpnStatusPillPresenter.show(theme: currentTheme())
     }
 
     // MARK: - Microsurvey
@@ -2161,6 +2219,7 @@ class BrowserViewController: UIViewController,
         } else {
             bottomContainer.addArrangedViewToTop(prompt, animated: false, completion: nil)
         }
+        overKeyboardContainer.scrollCollapsibleView = isBottomSearchBar ? prompt : nil
 
         prompt.applyTheme(theme: themeManager.getCurrentTheme(for: windowUUID))
     }
@@ -2180,14 +2239,15 @@ class BrowserViewController: UIViewController,
         } else {
             bottomContainer.addArrangedViewToTop(prompt, animated: false, completion: nil)
         }
+        overKeyboardContainer.scrollCollapsibleView = isBottomSearchBar ? prompt : nil
 
         prompt.applyTheme(theme: themeManager.getCurrentTheme(for: windowUUID))
     }
 
     // MARK: - Native Error Page
 
-    func showEmbeddedNativeErrorPage() {
-        browserDelegate?.showNativeErrorPage(overlayManager: overlayManager)
+    func showEmbeddedNativeErrorPage(_ errorPage: NativeErrorPageURL) {
+        browserDelegate?.showNativeErrorPage(errorPage)
     }
 
     // MARK: - Update content
@@ -2220,12 +2280,15 @@ class BrowserViewController: UIViewController,
     func updateInContentHomePanel(_ url: URL?, focusUrlBar: Bool = false) {
         let isAboutHomeURL = url.flatMap { InternalURL($0)?.isAboutHomeURL } ?? false
 
-        let isErrorURL = url.flatMap { InternalURL($0)?.isErrorPage } ?? false
+        var errorPage: NativeErrorPageURL?
+        if let url, let internalURL = InternalURL(url) {
+            errorPage = NativeErrorPageURL(internalURL: internalURL)
+        }
 
         if isAboutHomeURL {
             showEmbeddedHomepage(inline: true, isPrivate: tabManager.selectedTab?.isPrivate ?? false)
-        } else if isErrorURL && featureFlagsProvider.isEnabled(.nativeErrorPage) {
-            showEmbeddedNativeErrorPage()
+        } else if let errorPage, featureFlagsProvider.isEnabled(.nativeErrorPage) {
+            showEmbeddedNativeErrorPage(errorPage)
         } else {
             showEmbeddedWebview()
         }
@@ -2253,6 +2316,7 @@ class BrowserViewController: UIViewController,
 
         let recentSearchProvider = DefaultRecentSearchProvider(historyStorage: profile.places)
 
+        searchTelemetry.resetSearchSessionState()
         let searchViewModel = SearchViewModel(
             isPrivate: isPrivate,
             isBottomSearchBar: isBottomSearchBar,
@@ -2260,7 +2324,8 @@ class BrowserViewController: UIViewController,
             model: searchEnginesManager,
             tabManager: tabManager,
             trendingSearchClient: trendingClient,
-            recentSearchProvider: recentSearchProvider
+            recentSearchProvider: recentSearchProvider,
+            searchTelemetry: searchTelemetry
         )
         let searchController = SearchViewController(profile: profile,
                                                     viewModel: searchViewModel,
@@ -2622,14 +2687,6 @@ class BrowserViewController: UIViewController,
             return
         }
 
-        // If the webview lands on an internal error page URL without going through a fresh
-        // navigation failure (e.g. back/forward navigation replaying it from history), rebuild
-        // the native error page state from the URL itself so it reflects what's actually on
-        // screen rather than stale data from whatever failure last occurred.
-        if let url, let internalURL = InternalURL(url), internalURL.isErrorPage {
-            rebuildNativeErrorPageStateIfNeeded(for: url)
-        }
-
         // To prevent spoofing, if the origins are equal update the UI always
         if tab.url?.origin == url?.origin {
             tab.url = url
@@ -2651,28 +2708,6 @@ class BrowserViewController: UIViewController,
         }
     }
 
-    func rebuildNativeErrorPageStateIfNeeded(for errorPageURL: URL) {
-        guard
-            let components = URLComponents(url: errorPageURL, resolvingAgainstBaseURL: false),
-            let originalURLString = components.queryItems?.first(where: { $0.name == "url" })?.value,
-            let originalURL = URL(string: originalURLString),
-            let codeString = components.queryItems?.first(where: { $0.name == "code" })?.value,
-            let code = Int(codeString)
-        else { return }
-
-        let reconstitutedError = NSError(
-            domain: NSURLErrorDomain,
-            code: code,
-            userInfo: [NSURLErrorFailingURLErrorKey: originalURL]
-        )
-
-        let action = NativeErrorPageAction(
-            networkError: reconstitutedError,
-            windowUUID: windowUUID,
-            actionType: NativeErrorPageActionType.receivedError
-        )
-        store.dispatch(action)
-    }
     private func handleTitleChanged(tab: Tab) {
         // Ensure that the tab title *actually* changed to prevent repeated calls
         // to navigateInTab(tab:) except when ReaderModeState is active
@@ -2735,20 +2770,18 @@ class BrowserViewController: UIViewController,
     }
 
     func updateReaderModeState(for tab: Tab?, readerModeState: ReaderModeState) {
+        store.dispatch(ToolbarModernAction.readerModeStateDidChange(readerModeState: readerModeState),
+                       forWindowUUID: windowUUID)
+
         if isSummarizerToolbarFeatureEnabled {
             let action = ToolbarMiddlewareAction(
-                readerModeState: readerModeState,
                 windowUUID: windowUUID,
                 actionType: ToolbarMiddlewareActionType.loadSummaryState
             )
             store.dispatch(action)
         } else {
-            let action = ToolbarAction(
-                readerModeState: readerModeState,
-                windowUUID: windowUUID,
-                actionType: ToolbarActionType.readerModeStateChanged
-            )
-            store.dispatch(action)
+            store.dispatch(ToolbarModernAction.canSummarizeDidChange(canSummarize: false),
+                           forWindowUUID: windowUUID)
         }
     }
 
@@ -2990,6 +3023,8 @@ class BrowserViewController: UIViewController,
             navigationHandler?.showVPNLocationUnavailableAlert()
         case .vpnConnectionFailedAlert:
             navigationHandler?.showVPNConnectionFailedAlert()
+        case .vpnLaunchReconnectFailedAlert:
+            navigationHandler?.showVPNLaunchReconnectFailedAlert()
         }
     }
 
@@ -4033,6 +4068,7 @@ class BrowserViewController: UIViewController,
         addressToolbarContainer.applyUIMode(isPrivate: isPrivate, theme: currentTheme)
         documentLoadingView?.applyTheme(theme: currentTheme)
         quickAnswersReturnPillPresenter?.applyTheme(currentTheme)
+        vpnStatusPillPresenter.applyTheme(currentTheme)
 
         guard let contentScript = tabManager.selectedTab?.getContentScript(name: ReaderMode.name()) else { return }
         applyThemeForPreferences(profile.prefs, contentScript: contentScript)
@@ -4217,6 +4253,7 @@ class BrowserViewController: UIViewController,
 
     func addressToolbarDidEnterOverlayMode(_ view: UIView) {
         quickAnswersReturnPillPresenter?.updateVisibility()
+        vpnStatusPillPresenter.hide(animated: true)
         guard let profile = profile as? BrowserProfile else { return }
 
         if isSwipingTabsEnabled {
@@ -4518,14 +4555,14 @@ extension BrowserViewController: LegacyTabDelegate {
 
         if DefaultWKEngineConfigurationProvider.isProxyEnabled {
             let proxyLeakGuardHelper = ProxyLeakGuardHelper()
-            proxyLeakGuardHelper.onBlockedRequest = { [weak self, weak tab] _, _ in
+            proxyLeakGuardHelper.onBlockedRequest = { [weak self, weak tab] api, _ in
                 guard let self,
                       let tab,
                       tab === self.tabManager.selectedTab,
                       self.featureFlagsProvider.isEnabled(.vpnLeakGuardToast),
                       ProxyLeakGuardNoticeTracker.shared.shouldShowNotice()
                 else { return }
-                self.showProxyLeakGuardToast(isPrivate: tab.isPrivate)
+                self.showProxyLeakGuardToast(isPrivate: tab.isPrivate, blockedAPI: api)
             }
             tab.addContentScriptToPage(proxyLeakGuardHelper, name: ProxyLeakGuardHelper.name())
         }
@@ -5012,7 +5049,7 @@ extension BrowserViewController: TabManagerDelegate {
         updateTabCountUsingTabManager(tabManager)
     }
 
-    private func showProxyLeakGuardToast(isPrivate: Bool) {
+    private func showProxyLeakGuardToast(isPrivate: Bool, blockedAPI: ProxyLeakGuardHelper.BlockedAPI) {
         let viewModel = ButtonToastViewModel(labelText: .VPN.ProxyLeakGuard.BlockedContentToast,
                                              buttonText: .VPN.ProxyLeakGuard.LearnMoreButton)
         let toast = ButtonToast(viewModel: viewModel,
@@ -5022,6 +5059,7 @@ extension BrowserViewController: TabManagerDelegate {
             self?.openURLInNewTab(ProxyLeakGuardHelper.learnMoreURL, isPrivate: isPrivate)
         })
         show(toast: toast)
+        vpnTelemetry.recordLeakGuardToastShown(blockedAPI: VPNLeakGuardBlockedAPI(blockedAPI))
     }
 
     func showPlainToast(message: String) {
@@ -5212,6 +5250,8 @@ extension BrowserViewController: KeyboardHelperDelegate {
 
     func keyboardHelper(_ keyboardHelper: KeyboardHelper, keyboardDidHideWithState state: KeyboardState) {
         updateKeyboardState(nil)
+        adjustBottomSearchBarForKeyboard()
+        updateBottomContentStackViewConstraints()
         let toolbarState = store.state.componentState(ToolbarState.self, for: .toolbar, window: windowUUID)
         let isEditing = toolbarState?.addressToolbar.isEditing == true
         if !isEditing {
@@ -5253,12 +5293,21 @@ extension BrowserViewController: KeyboardHelperDelegate {
         let wasKeyboardShowing = keyboardState != nil
         // Show and frame change notifications can describe a hidden keyboard (e.g. on rotation),
         // so only keep the state while the keyboard is actually on screen.
-        keyboardState = state.flatMap { $0.intersectionHeightForView(view) > 0 ? $0 : nil }
+        keyboardState = state.flatMap { isKeyboardOnScreen($0) ? $0 : nil }
         guard (keyboardState != nil) != wasKeyboardShowing else { return }
 
         UIView.performWithoutAnimation {
             updateBlurViews()
         }
+    }
+
+    /// On iPhone the keyboard is always docked and spans the full width of the view. Frames sent while returning
+    /// from the background can be rotated for the other orientation and overlap the view without any keyboard there.
+    private func isKeyboardOnScreen(_ state: KeyboardState) -> Bool {
+        let overlap = state.intersectionForView(view)
+        guard overlap.size.height > 0 else { return false }
+        guard UIDevice.current.userInterfaceIdiom != .pad else { return true }
+        return overlap.size.width >= view.bounds.width - 1
     }
 
     private func cancelEditingMode() {

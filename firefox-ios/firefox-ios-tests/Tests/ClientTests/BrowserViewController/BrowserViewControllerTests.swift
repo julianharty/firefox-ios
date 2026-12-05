@@ -139,14 +139,16 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         let actionType = try XCTUnwrap(actionCalled.actionType as? GeneralBrowserActionType)
 
         XCTAssertEqual(mockStore.dispatchedActions.count, 4)
-        XCTAssertEqual(mockStore.dispatchedModernActions.count, 1)
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 2)
         XCTAssertEqual(actionType, GeneralBrowserActionType.didSelectedTabChangeToHomepage)
     }
 
-    func testUpdateReaderModeState_whenSummarizeFeatureOn_dispatchesToolbarMiddlewareAction() throws {
-        setIsHostedSummarizerEnabled(true)
+    func testUpdateReaderModeState_whenSummarizeFeatureOn_dispatchesReaderModeStateAndLoadSummaryState() throws {
         let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
-        let subject = createSubject()
+        expectation.expectedFulfillmentCount = 2
+        let nimbusUtils = MockSummarizerNimbusUtils()
+        nimbusUtils.isToolbarButtonEnabled = true
+        let subject = createSubject(summarizerNimbusUtils: nimbusUtils)
         let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
         tab.webView = MockTabWebView(tab: tab)
 
@@ -156,8 +158,44 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         subject.updateReaderModeState(for: tab, readerModeState: .active)
         wait(for: [expectation])
 
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 1)
+        XCTAssertEqual(mockStore.dispatchedActions.count, 1)
+
+        let modernAction = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case .readerModeStateDidChange(.active) = modernAction else {
+            return XCTFail("Unexpected action \(modernAction)")
+        }
+
         let action = try XCTUnwrap(mockStore.dispatchedActions.first as? ToolbarMiddlewareAction)
-        XCTAssertEqual(action.readerModeState, .active)
+        XCTAssertEqual(action.actionType as? ToolbarMiddlewareActionType, .loadSummaryState)
+    }
+
+    func testUpdateReaderModeState_whenSummarizeFeatureOff_dispatchesReaderModeStateAndCanSummarizeFalse() throws {
+        let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
+        expectation.expectedFulfillmentCount = 2
+        let nimbusUtils = MockSummarizerNimbusUtils()
+        nimbusUtils.isToolbarButtonEnabled = false
+        let subject = createSubject(summarizerNimbusUtils: nimbusUtils)
+        let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
+
+        mockStore.dispatchCalled = {
+            expectation.fulfill()
+        }
+        subject.updateReaderModeState(for: tab, readerModeState: .active)
+        wait(for: [expectation])
+
+        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 2)
+
+        let readerModeAction = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case .readerModeStateDidChange(.active) = readerModeAction else {
+            return XCTFail("Unexpected action \(readerModeAction)")
+        }
+
+        let canSummarizeAction = try XCTUnwrap(mockStore.dispatchedModernActions.last as? ToolbarModernAction)
+        guard case .canSummarizeDidChange(false) = canSummarizeAction else {
+            return XCTFail("Unexpected action \(canSummarizeAction)")
+        }
     }
 
     func testSearchEnginesDidUpdate_dispatchesSearchEngineDidChangeAction() throws {
@@ -168,22 +206,6 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         let action = try XCTUnwrap(mockStore.dispatchedModernActions.first as? SearchSettingsModernAction)
         XCTAssertEqual(action, .searchEngineDidChange)
     }
-
-    // TODO(FXIOS-13126): Fix and uncomment this test
-//    func testUpdateReaderModeState_whenSummarizeFeatureOff_dispatchesToolbarAction() throws {
-//        let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
-//        let subject = createSubject()
-//        let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
-//
-//        mockStore.dispatchCalled = {
-//            expectation.fulfill()
-//        }
-//        subject.updateReaderModeState(for: tab, readerModeState: .active)
-//        wait(for: [expectation])
-//
-//        let action = try XCTUnwrap(mockStore.dispatchedActions.first as? ToolbarMiddlewareAction)
-//        XCTAssertEqual(action.readerModeState, .active)
-//    }
 
     func testHandle_withoutURL_withSelectedTab_notRestoring_opensBlankNewTab_ifTabHasURL_and_isNotHomepage() {
         let mockBVC = MockBrowserViewController(profile: profile, tabManager: tabManager)
@@ -619,55 +641,6 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         XCTAssertNil(recordVisitManager.lastVisitObservation)
     }
 
-    // MARK: - rebuildNativeErrorPageStateIfNeeded
-
-    func testRebuildNativeErrorPageStateIfNeeded_validWaybackURL_dispatchesReceivedError() {
-        let subject = createSubject()
-        let waybackCode = Int(CFNetworkErrors.cfurlErrorCannotFindHost.rawValue)
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?url=https%3A%2F%2Fexample.com&code=\(waybackCode)"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        guard let dispatchedAction = mockStore.dispatchedActions.last as? NativeErrorPageAction else {
-            XCTFail("Expected a NativeErrorPageAction to be dispatched")
-            return
-        }
-        XCTAssertEqual(dispatchedAction.actionType as? NativeErrorPageActionType, .receivedError)
-        XCTAssertEqual(dispatchedAction.networkError?.code, waybackCode)
-        XCTAssertEqual(
-            dispatchedAction.networkError?.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
-            URL(string: "https://example.com")
-        )
-    }
-
-    func testRebuildNativeErrorPageStateIfNeeded_missingCodeParam_doesNotDispatch() {
-        let subject = createSubject()
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?url=https%3A%2F%2Fexample.com"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
-    }
-
-    func testRebuildNativeErrorPageStateIfNeeded_missingURLParam_doesNotDispatch() {
-        let subject = createSubject()
-        let waybackCode = Int(CFNetworkErrors.cfurlErrorCannotFindHost.rawValue)
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?code=\(waybackCode)"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
-    }
-
     // MARK: - ReaderMode
 
     func testReaderModeBar_didSelectSummarizeButton_dispatchesGeneralBrowserAction() throws {
@@ -895,12 +868,14 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
     // MARK: - Private
 
     private func createSubject(gleanWrapper: GleanWrapper = DefaultGleanWrapper(),
+                               summarizerNimbusUtils: SummarizerNimbusUtils = DefaultSummarizerNimbusUtils(),
                                file: StaticString = #filePath,
                                line: UInt = #line) -> BrowserViewController {
         let subject = BrowserViewController(profile: profile,
                                             tabManager: tabManager,
                                             gleanWrapper: gleanWrapper,
                                             appStartupTelemetry: appStartupTelemetry,
+                                            summarizerNimbusUtils: summarizerNimbusUtils,
                                             recordVisitManager: recordVisitManager)
         screenshotHelper = MockScreenshotHelper(controller: subject)
         subject.screenshotHelper = screenshotHelper
