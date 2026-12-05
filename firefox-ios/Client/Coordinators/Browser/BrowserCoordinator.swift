@@ -15,6 +15,7 @@ import Redux
 import PDFKit
 import SummarizeKit
 import QuickAnswersKit
+import X509
 
 import enum MozillaAppServices.VisitType
 import struct MozillaAppServices.CreditCard
@@ -33,7 +34,6 @@ final class BrowserCoordinator: BaseCoordinator,
                           PrivateHomepageDelegate,
                           WindowEventCoordinator,
                           MainMenuCoordinatorDelegate,
-                          ETPCoordinatorSSLStatusDelegate,
                           SearchEngineSelectionCoordinatorDelegate,
                           TermsOfUseDelegate,
                           ShareSheetCoordinatorDelegate,
@@ -422,12 +422,6 @@ final class BrowserCoordinator: BaseCoordinator,
         }
     }
 
-    // MARK: - ETPCoordinatorSSLStatusDelegate
-
-    var showHasOnlySecureContentInTrackingPanel: Bool {
-        return browserViewController.tabManager.selectedTab?.currentWebView()?.hasOnlySecureContent ?? false
-    }
-
     // MARK: - Route handling
 
     override func canHandle(route: Route) -> Bool {
@@ -642,8 +636,7 @@ final class BrowserCoordinator: BaseCoordinator,
 
     private func showETPMenu(sourceView: UIView) {
         let enhancedTrackingProtectionCoordinator = EnhancedTrackingProtectionCoordinator(router: router,
-                                                                                          tabManager: tabManager,
-                                                                                          secureConnectionDelegate: self)
+                                                                                          tabManager: tabManager)
         enhancedTrackingProtectionCoordinator.parentCoordinator = self
         add(child: enhancedTrackingProtectionCoordinator)
         enhancedTrackingProtectionCoordinator.start(sourceView: sourceView)
@@ -737,7 +730,7 @@ final class BrowserCoordinator: BaseCoordinator,
     }
 
     func editBookmarkForCurrentTab() {
-        guard let urlString = tabManager.selectedTab?.url?.absoluteString else { return }
+        guard let urlString = tabManager.selectedTab?.url?.saveableURL.absoluteString else { return }
         browserViewController.openBookmarkEditPanel(urlString: urlString)
     }
 
@@ -1542,6 +1535,28 @@ final class BrowserCoordinator: BaseCoordinator,
         presentVPNAlert(alert)
     }
 
+    /// Reuses the session error strings for now.
+    func showVPNLaunchReconnectFailedAlert() {
+        guard vpnAlert == nil else { return }
+        let alert = UIAlertController(
+            title: .VPN.ErrorBrowsingPopup.Title,
+            message: .VPN.ErrorBrowsingPopup.Body,
+            preferredStyle: .alert
+        )
+        addVPNAlertAction(
+            to: alert,
+            title: .VPN.ErrorBrowsingPopup.Continue,
+            style: .destructive,
+            action: .launchReconnectContinueWithoutVPN
+        )
+        addVPNAlertAction(
+            to: alert,
+            title: .VPN.ErrorBrowsingPopup.CloseAllTabs,
+            action: .launchReconnectCloseAllTabs
+        )
+        presentVPNAlert(alert)
+    }
+
     private func addVPNAlertAction(
         to alert: UIAlertController,
         title: String,
@@ -1642,7 +1657,9 @@ final class BrowserCoordinator: BaseCoordinator,
     }
 
     func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL, title: String) {
-        let certificates = CertificateHelper.certificatesFromErrorURL(errorPageURL, logger: logger)
+        guard let internalURL = InternalURL(errorPageURL),
+              let certificateData = NativeErrorPageURL(internalURL: internalURL)?.certificateData else { return }
+        let certificates = certificates(from: certificateData)
         guard !certificates.isEmpty else { return }
 
         let topLevelDomain = originalURL.host ?? originalURL.absoluteString
@@ -1698,17 +1715,13 @@ final class BrowserCoordinator: BaseCoordinator,
         present(navigationController)
     }
 
-    func showNativeErrorPage(overlayManager: OverlayModeManager) {
-        if nativeErrorPageViewController != nil {
-            // Already showing a native error page, the existing instance will
-            // pick up the new error state via its Redux subscription.
-            return
-        }
+    func showNativeErrorPage(_ errorPage: NativeErrorPageURL) {
+        if nativeErrorPageViewController?.errorPage == errorPage { return }
 
         let errorPageController = NativeErrorPageViewController(
+            errorPage: errorPage,
             windowUUID: windowUUID,
-            tabManager: tabManager,
-            overlayManager: overlayManager
+            tabManager: tabManager
         )
         guard browserViewController.embedContent(errorPageController) else {
             logger.log("Unable to embed error page", level: .debug, category: .coordinator)
@@ -1998,6 +2011,16 @@ final class BrowserCoordinator: BaseCoordinator,
         let rootVC = (browserPresentedVC as? UINavigationController)?.viewControllers.first
         if rootVC === expectedCoordinator.router.rootViewController {
             action(expectedCoordinator)
+        }
+    }
+
+    private func certificates(from data: Data) -> [Certificate] {
+        do {
+            let certificate = try Certificate(derEncoded: Array(data))
+            return [certificate]
+        } catch {
+            logger.log("Failed to parse certificate from error page", level: .warning, category: .certificate)
+            return []
         }
     }
 }

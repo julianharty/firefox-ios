@@ -63,6 +63,8 @@ class MockBrowserCoordinator: BrowserNavigationHandler,
     var showVPNDataLimitAlertCalled = 0
     var showVPNLocationUnavailableAlertCalled = 0
     var showVPNConnectionFailedAlertCalled = 0
+    var showVPNLaunchReconnectFailedAlertCalled = 0
+    var presentVPNSettingsCalled = 0
     var searchGoogleLensCalled = 0
     var searchGoogleLensSource: GoogleLensTelemetry.Source?
     var searchGoogleLensTimerId: GleanTimerId?
@@ -225,6 +227,14 @@ class MockBrowserCoordinator: BrowserNavigationHandler,
         showVPNConnectionFailedAlertCalled += 1
     }
 
+    func showVPNLaunchReconnectFailedAlert() {
+        showVPNLaunchReconnectFailedAlertCalled += 1
+    }
+
+    func presentVPNSettings() {
+        presentVPNSettingsCalled += 1
+    }
+
     func searchGoogleLens(with image: UIImage,
                           source: GoogleLensTelemetry.Source,
                           searchTimerId: GleanTimerId?) {
@@ -260,7 +270,7 @@ class MockBrowserCoordinator: BrowserNavigationHandler,
         browserHasLoadedCalled += 1
     }
 
-    func showNativeErrorPage(overlayManager: any Client.OverlayModeManager) {
+    func showNativeErrorPage(_ errorPage: NativeErrorPageURL) {
         showNativeErrorPageCalled += 1
     }
 
