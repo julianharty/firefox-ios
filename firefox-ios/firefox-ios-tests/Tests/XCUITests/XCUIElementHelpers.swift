@@ -490,8 +490,15 @@ func timeoutDiagnostics(_ stats: PollStats, in app: XCUIApplication = XCUIApplic
 func webContentSummary(in app: XCUIApplication = XCUIApplication()) -> String {
     let webView = app.webViews.firstMatch
     guard webView.exists else { return "no web view on screen" }
-    let count = webView.descendants(matching: .any).count
-    return "web view on screen exposing \(count) accessibility element\(count == 1 ? "" : "s")"
+    let count = webContentElements(of: webView).count
+    return "web view on screen exposing \(count) content element\(count == 1 ? "" : "s")"
+}
+
+/// The page's own elements inside a web view. WebKit wraps the page in nested `WebView` elements and
+/// scroll-bar `Other`s that exist before any content does, so those types are excluded.
+func webContentElements(of webView: XCUIElement) -> XCUIElementQuery {
+    let wrapperTypes = [XCUIElement.ElementType.webView.rawValue, XCUIElement.ElementType.other.rawValue]
+    return webView.descendants(matching: .any).matching(NSPredicate(format: "NOT (elementType IN %@)", wrapperTypes))
 }
 
 struct HostLoad {

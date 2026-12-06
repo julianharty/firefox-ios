@@ -518,9 +518,18 @@ class BaseTestCase: XCTestCase {
         } else {
             return
         }
-        let webContent = webView.descendants(matching: .any).firstMatch
-        let outcome = pollUntil(timeout: budget) { webContent.exists }
-        if !outcome.satisfied {
+        let webContent = webContentElements(of: webView).firstMatch
+        let reloadButton = app.buttons[AccessibilityIdentifiers.Toolbar.reloadButton]
+        var finishedEmpty = false
+        let outcome = pollUntil(timeout: budget) {
+            if webContent.exists { return true }
+            finishedEmpty = reloadButton.exists && !progressIndicator.exists
+            return finishedEmpty
+        }
+        if finishedEmpty {
+            XCTContext.runActivity(named: "waitUntilPageLoad: load finished with no web content after "
+                                   + outcome.stats.summary) { _ in }
+        } else if !outcome.satisfied {
             let web = outcome.stats.slowestPoll < pollTimeThatMeansTheSessionIsNotAnswering
                 ? webContentSummary(in: app) : "web view not inspected: the automation session is not answering"
             XCTContext.runActivity(named: "waitUntilPageLoad: no web content after "
