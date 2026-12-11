@@ -506,6 +506,3 @@ Secondary button on the onboarding card that prompts users to enable syncing for
 /* String used to describes the title of what Firefox is on the welcome onboarding page for current version in our Onboarding screens. */
 "Onboarding.Welcome.Title.v114" = "Dobrodošli na neodvisnem internetu";
 
-/* Title of an onboarding card that introduces the built-in VPN. %1$@ is the app name (for example, Firefox). */
-"VPN.Onboarding.Title.v160" = "Preizkusite %1$@ov vgrajeni VPN";
-
